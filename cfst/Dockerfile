@@ -4,9 +4,14 @@ ARG TARGETARCH
 RUN apk add --no-cache tzdata ca-certificates coreutils curl \
  && curl -fsSL -o /tmp/cfst.tar.gz \
     "https://github.com/XIU2/CloudflareSpeedTest/releases/download/${CFST_VERSION}/cfst_linux_${TARGETARCH}.tar.gz" \
- && mkdir -p /opt/cfst && tar -xzf /tmp/cfst.tar.gz -C /opt/cfst \
- && rm /tmp/cfst.tar.gz && chmod +x /opt/cfst/cfst \
- && apk del curl
+ && mkdir -p /tmp/x /opt/cfst && tar -xzf /tmp/cfst.tar.gz -C /tmp/x \
+ && echo "压缩包内容:" && find /tmp/x \
+ && BIN=$(find /tmp/x -type f \( -iname 'cfst' -o -iname 'CloudflareST' \) | head -n1) \
+ && [ -n "$BIN" ] || { echo "未找到 cfst 可执行文件"; exit 1; } \
+ && cp "$BIN" /opt/cfst/cfst && chmod +x /opt/cfst/cfst \
+ && IPF=$(find /tmp/x -type f -name 'ip.txt' | head -n1) \
+ && [ -n "$IPF" ] && cp "$IPF" /opt/cfst/ip.txt \
+ && rm -rf /tmp/x /tmp/cfst.tar.gz && apk del curl
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 ENV TZ=Asia/Shanghai RUN_AT=03:30 CFST_ARGS="-dn 10 -tl 250 -sl 1" OUT_DIR=/data
