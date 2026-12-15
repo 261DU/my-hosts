@@ -46,6 +46,7 @@ README.md                    给用户看的说明
 | `CF_RESULT` | `/data/cf/result.csv` | cfst 结果文件 |
 | `CF_TOP` | `5` | 取前几个优选 IP 复核 |
 | `CF_MAX_AGE` | `48` | 结果过期时间（小时） |
+| `MAX_LATENCY` | `800` | 最快 IP 的 TLS 延迟（ms）超过此值不写入规则，走默认解析；`0` 为不限制 |
 
 cfst 容器：`RUN_AT`（默认 `03:30`）、`CFST_ARGS`（默认 `-dn 10 -tl 250 -sl 1`）、`OUT_DIR`（默认 `/data`）。升级 CloudflareST 改 `cfst/Dockerfile` 里的 `CFST_VERSION`。
 

@@ -10,9 +10,13 @@ DEFAULT_DOMAINS = "/app/domains.txt"
 RUN_AT = os.getenv("RUN_AT", "04:00")
 PORT = int(os.getenv("PORT", "26110"))
 TIMEOUT = float(os.getenv("TIMEOUT", "3"))
+MAX_LATENCY = float(os.getenv("MAX_LATENCY", "800"))  # ms，超过不写入规则；0 = 不限制
 CF_RESULT = os.getenv("CF_RESULT", "/data/cf/result.csv")
 CF_TOP = int(os.getenv("CF_TOP", "5"))
 CF_MAX_AGE = float(os.getenv("CF_MAX_AGE", "48"))  # 小时
+# GitHub 静态资源（Fastly）固定候选，弥补 DoH 返回 IP 过少
+GITHUB_FASTLY = {f"185.199.{n}.133" for n in range(108, 112)}
+GITHUB_FASTLY_SUFFIX = ("githubusercontent.com", "githubassets.com")
 DOH = [
     "https://dns.alidns.com/resolve?name={}&type=A",
     "https://doh.pub/resolve?name={}&type=A",
@@ -36,6 +40,8 @@ def doh_query(url, domain):
 
 def candidates(domain):
     ips = set()
+    if domain.endswith(GITHUB_FASTLY_SUFFIX):
+        ips |= GITHUB_FASTLY
     for u in DOH:
         ips |= doh_query(u, domain)
     try:
@@ -59,6 +65,15 @@ def tls_latency(ip, domain):
     return statistics.median(res) if len(res) >= 2 else None
 
 
+def accept(domain, lat, ip, tag, ok, total):
+    """延迟超过 MAX_LATENCY 时丢弃，让该域名走默认解析。"""
+    if MAX_LATENCY and lat > MAX_LATENCY:
+        log(f"[slow] {domain}: 最快 {ip} {lat:.0f}ms > {MAX_LATENCY:.0f}ms，不写入")
+        return domain, None
+    log(f"[{tag}] {domain} -> {ip} {lat:.0f}ms （{ok}/{total} 可用）")
+    return domain, ip
+
+
 def best_ip(domain):
     ips = candidates(domain)
     scored = [(lat, ip) for ip in ips if (lat := tls_latency(ip, domain)) is not None]
@@ -66,8 +81,7 @@ def best_ip(domain):
         log(f"[x] {domain}: 无可用 IP（候选 {len(ips)}）")
         return domain, None
     lat, ip = min(scored)
-    log(f"[ok] {domain} -> {ip} {lat:.0f}ms （{len(scored)}/{len(ips)} 可用）")
-    return domain, ip
+    return accept(domain, lat, ip, "ok", len(scored), len(ips))
 
 
 def parse_domains(path):
@@ -130,8 +144,7 @@ def best_cf_ip(domain, cf_ips):
     scored = [(lat, ip) for ip in cf_ips if (lat := tls_latency(ip, domain)) is not None]
     if scored:
         lat, ip = min(scored)
-        log(f"[cf] {domain} -> {ip} {lat:.0f}ms （{len(scored)}/{len(cf_ips)} 可用）")
-        return domain, ip
+        return accept(domain, lat, ip, "cf", len(scored), len(cf_ips))
     if cf_ips:
         log(f"[cf] {domain}: 优选 IP 均不可用，回退 DoH 测速")
     return best_ip(domain)

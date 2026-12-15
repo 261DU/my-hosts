@@ -47,6 +47,7 @@ example.com
 | `CF_RESULT` | `/data/cf/result.csv` | cfst 结果文件 |
 | `CF_TOP` | `5` | 取前几个优选 IP 做复核 |
 | `CF_MAX_AGE` | `48` | 结果超过多少小时视为过期，回退 DoH |
+| `MAX_LATENCY` | `800` | 最快 IP 延迟超过多少 ms 不写入规则（走默认解析），`0` 不限制 |
 
 **cfst**
 | 变量 | 默认 | 说明 |

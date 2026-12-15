@@ -11,7 +11,7 @@ user-images.githubusercontent.com
 # Steam
 store.steampowered.com
 api.steampowered.com
-steamcommunity.com
+# steamcommunity.com  # SNI 阻断，改 hosts 无效，需代理或 Watt Toolkit
 help.steampowered.com
 login.steampowered.com
 community.cloudflare.steamstatic.com
