@@ -1,0 +1,13 @@
+services:
+  my-hosts:
+    image: ghcr.io/261du/my-hosts:latest
+    container_name: my-hosts
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - RUN_AT=04:00
+    volumes:
+      - ./data:/data
+      - ./domains.txt:/app/domains.txt:ro   # 可选：挂载后改域名只需重启
+    ports:
+      - "26110:26110"

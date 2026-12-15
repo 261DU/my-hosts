@@ -1,0 +1,22 @@
+# GitHub
+github.com
+api.github.com
+gist.github.com
+codeload.github.com
+github.githubassets.com
+raw.githubusercontent.com
+objects.githubusercontent.com
+avatars.githubusercontent.com
+user-images.githubusercontent.com
+# Steam
+store.steampowered.com
+api.steampowered.com
+steamcommunity.com
+help.steampowered.com
+login.steampowered.com
+community.cloudflare.steamstatic.com
+store.cloudflare.steamstatic.com
+# TMDB
+www.themoviedb.org
+api.themoviedb.org
+image.tmdb.org
