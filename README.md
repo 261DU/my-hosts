@@ -1,39 +1,62 @@
 # my-hosts
 
-每天自动测速 GitHub / Steam / TMDB 等域名的最快可用 IP，生成 AdGuard Home 可订阅的规则。
+每天自动测速 GitHub / Steam / TMDB 等域名的最快可用 IP，并支持 Cloudflare 站点优选，生成 AdGuard Home 可订阅的规则。
 
 ## 原理
-1. 用多个 DoH（阿里、腾讯、Cloudflare、Google）收集候选 IP
-2. 对每个 IP 做 TCP+TLS 握手并校验证书（过滤污染 IP），取 3 次中位数
-3. 生成 `hosts.txt` 和 `adguard.txt`（`$dnsrewrite` 格式），通过 HTTP 26110 端口提供
+1. 普通域名：用多个 DoH（阿里、腾讯、Cloudflare、Google）收集候选 IP
+2. Cloudflare 域名：由 `cfst` 容器（[CloudflareSpeedTest](https://github.com/XIU2/CloudflareSpeedTest)）每天扫描 CF IP 段，输出 `data/cf/result.csv`，my-hosts 取前几名
+3. 对每个 IP 做 TCP+TLS 握手并校验证书（过滤污染 / 不可用 IP），取 3 次中位数，选最快的
+4. 生成 `hosts.txt` 和 `adguard.txt`（`$dnsrewrite` 格式），通过 HTTP 26110 端口提供
 
 ## 部署
 ```bash
-docker compose up -d --build
+docker compose pull
+docker compose up -d
+docker logs -f my-hosts-cfst   # 看 CF 优选
 docker logs -f my-hosts
-curl http://<机器IP>:26110/adguard.txt
+curl http://127.0.0.1:26110/adguard.txt
 ```
+
+> cfst 首次启动会马上测一次，耗时几分钟；my-hosts 可能先于它完成，此时 CF 域名会回退 DoH 测速，第二天就会用上优选结果。想立即生效可在 cfst 完成后 `docker restart my-hosts`。
 
 ## AdGuard Home 订阅
 过滤器 → DNS 黑名单 → 添加黑名单 → 自定义列表：
 
-- `http://<机器IP>:26110/adguard.txt`（推荐）
-- 或 `http://<机器IP>:26110/hosts.txt`
+- `http://<宿主机IP>:26110/adguard.txt`（推荐）
+- 或 `http://<宿主机IP>:26110/hosts.txt`
 
-同一 Docker 网络下可用 `http://my-hosts:26110/adguard.txt`。
+compose 默认 `network_mode: host`，不能用容器名访问；ADGH 在同一台机器上可填 `http://127.0.0.1:26110/adguard.txt`。
+
+## 自定义域名
+新建 `config/domains.txt`（格式同仓库里的 `domains.txt`），然后 `docker restart my-hosts`；没有这个文件时使用镜像自带列表。
+
+`[cloudflare]` 之后的域名走 CF 优选：
+```
+github.com
+[cloudflare]
+example.com
+```
 
 ## 配置
+**my-hosts**
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `RUN_AT` | `04:00` | 每天运行时间（启动时也会立即跑一次） |
 | `TIMEOUT` | `3` | 单次连接超时（秒） |
 | `PORT` | `26110` | HTTP 端口 |
+| `CF_RESULT` | `/data/cf/result.csv` | cfst 结果文件 |
+| `CF_TOP` | `5` | 取前几个优选 IP 做复核 |
+| `CF_MAX_AGE` | `48` | 结果超过多少小时视为过期，回退 DoH |
 
-增加域名：新建 `config/domains.txt`（格式同仓库里的 `domains.txt`），然后 `docker restart my-hosts`；没有这个文件时使用镜像自带列表。
-
-compose 默认使用 `network_mode: host`，26110 直接监听在宿主机，端口冲突时用 `PORT` 环境变量修改。
+**cfst**
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RUN_AT` | `03:30` | 每天运行时间，建议早于 my-hosts |
+| `CFST_ARGS` | `-dn 10 -tl 250 -sl 1` | 传给 CloudflareST 的参数；默认测速地址失效时加 `-url https://你的测速地址` |
 
 ## 注意
 - 必须部署在与 ADGH 相同的网络（家里/局域网），不要放海外服务器。
 - 容器自身 DNS 不要走 ADGH 的这份规则。
+- cfst 测速会短时间占满带宽，默认放在凌晨。
+- 只对开启了 Cloudflare 代理（橙色云朵）的站点有效。
 - 对 SNI 阻断无效，此时仍需代理。

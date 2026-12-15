@@ -1,4 +1,6 @@
 .git
 data/
+config/
+cfst/
 .github/
 *.md

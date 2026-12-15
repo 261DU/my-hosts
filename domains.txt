@@ -20,3 +20,9 @@ store.cloudflare.steamstatic.com
 www.themoviedb.org
 api.themoviedb.org
 image.tmdb.org
+
+# ---- Cloudflare 优选组 ----
+# 以下域名不走 DoH，使用 cfst 测出的优选 IP（必须是开启 CF 代理的站点）
+# 确认方法：curl -sI https://域名 返回头含 server: cloudflare 或 cf-ray
+[cloudflare]
+# example.com

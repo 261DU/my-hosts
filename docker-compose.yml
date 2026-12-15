@@ -1,6 +1,18 @@
 services:
+  cfst:
+    image: 261du/my-hosts-cfst:latest      # Docker Hub；备用 ghcr.io/261du/my-hosts-cfst:latest
+    container_name: my-hosts-cfst
+    restart: unless-stopped
+    network_mode: host          # 测速必须用宿主机网络
+    environment:
+      - TZ=Asia/Shanghai
+      - RUN_AT=03:30            # 比 my-hosts 早半小时
+      # - CFST_ARGS=-dn 10 -tl 250 -sl 1 -url https://你的测速地址
+    volumes:
+      - ./data/cf:/data
+
   my-hosts:
-    image: ghcr.io/261du/my-hosts:latest
+    image: 261du/my-hosts:latest           # Docker Hub；备用 ghcr.io/261du/my-hosts:latest
     container_name: my-hosts
     restart: unless-stopped
     network_mode: host          # 用宿主机网络测速更真实；26110 直接监听在宿主机
@@ -8,6 +20,8 @@ services:
       - TZ=Asia/Shanghai
       - RUN_AT=04:00
       # - PORT=26110
+      # - CF_TOP=5
+      # - CF_MAX_AGE=48
     volumes:
-      - ./data:/data
+      - ./data:/data            # 含 cfst 输出的 data/cf/result.csv
       - ./config:/config        # 可选：放 config/domains.txt 自定义域名，没有则用镜像自带列表

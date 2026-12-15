@@ -1,4 +1,4 @@
-import json, os, socket, ssl, statistics, threading, time, urllib.request
+import csv, json, os, socket, ssl, statistics, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
@@ -10,6 +10,9 @@ DEFAULT_DOMAINS = "/app/domains.txt"
 RUN_AT = os.getenv("RUN_AT", "04:00")
 PORT = int(os.getenv("PORT", "26110"))
 TIMEOUT = float(os.getenv("TIMEOUT", "3"))
+CF_RESULT = os.getenv("CF_RESULT", "/data/cf/result.csv")
+CF_TOP = int(os.getenv("CF_TOP", "5"))
+CF_MAX_AGE = float(os.getenv("CF_MAX_AGE", "48"))  # 小时
 DOH = [
     "https://dns.alidns.com/resolve?name={}&type=A",
     "https://doh.pub/resolve?name={}&type=A",
@@ -67,24 +70,81 @@ def best_ip(domain):
     return domain, ip
 
 
+def parse_domains(path):
+    """返回 (普通域名, CF 域名)。[cloudflare] 之后归入 CF 组，其他 [xxx] 切回普通组。"""
+    normal, cf = [], []
+    target = normal
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                target = cf if line[1:-1].strip().lower() == "cloudflare" else normal
+                continue
+            target.append(line)
+    return normal, cf
+
+
 def load_domains():
     """优先读挂载的 DOMAINS_FILE；不存在、是目录或为空时回退到镜像自带列表。"""
     for path in (DOMAINS_FILE, DEFAULT_DOMAINS):
         if not os.path.isfile(path):
             continue
-        with open(path, encoding="utf-8") as f:
-            domains = [l.strip() for l in f if l.strip() and not l.strip().startswith("#")]
-        if domains:
+        normal, cf = parse_domains(path)
+        if normal or cf:
             log(f"使用域名列表: {path}")
-            return domains
+            return normal, cf
     raise RuntimeError("没有可用的域名列表")
 
 
+def load_cf_ips():
+    """读取 cfst 的 result.csv（已按下载速度排序），取前 CF_TOP 个 IPv4；缺失或过期返回空。"""
+    if not os.path.isfile(CF_RESULT):
+        log(f"[cf] 未找到 {CF_RESULT}，CF 域名回退 DoH 测速")
+        return []
+    age = (time.time() - os.path.getmtime(CF_RESULT)) / 3600
+    if age > CF_MAX_AGE:
+        log(f"[cf] 结果已过期 {age:.0f}h > {CF_MAX_AGE:.0f}h，CF 域名回退 DoH 测速")
+        return []
+    ips = []
+    try:
+        with open(CF_RESULT, encoding="utf-8-sig", newline="") as f:
+            rows = csv.reader(f)
+            next(rows, None)  # 表头
+            for row in rows:
+                ip = row[0].strip() if row else ""
+                if ip and ":" not in ip and ip not in ips:
+                    ips.append(ip)
+                if len(ips) >= CF_TOP:
+                    break
+    except Exception as e:
+        log("[cf] 读取结果失败:", e)
+        return []
+    log(f"[cf] 优选 IP: {', '.join(ips) or '无'}")
+    return ips
+
+
+def best_cf_ip(domain, cf_ips):
+    """用优选 IP 对域名做 TLS 复核（校验证书），选可用且最快的；全部失败回退普通测速。"""
+    scored = [(lat, ip) for ip in cf_ips if (lat := tls_latency(ip, domain)) is not None]
+    if scored:
+        lat, ip = min(scored)
+        log(f"[cf] {domain} -> {ip} {lat:.0f}ms （{len(scored)}/{len(cf_ips)} 可用）")
+        return domain, ip
+    if cf_ips:
+        log(f"[cf] {domain}: 优选 IP 均不可用，回退 DoH 测速")
+    return best_ip(domain)
+
+
 def run():
-    domains = load_domains()
-    log(f"开始检测 {len(domains)} 个域名")
+    normal, cf = load_domains()
+    cf_ips = load_cf_ips() if cf else []
+    log(f"开始检测 {len(normal)} 个普通域名、{len(cf)} 个 CF 域名")
     with ThreadPoolExecutor(8) as ex:
-        results = [r for r in ex.map(best_ip, domains) if r[1]]
+        futs = [ex.submit(best_ip, d) for d in normal] + \
+               [ex.submit(best_cf_ip, d, cf_ips) for d in cf]
+        results = [r for r in (f.result() for f in futs) if r[1]]
     stamp = datetime.now().strftime("%F %T")
     hosts = [f"# Updated: {stamp}"] + [f"{ip} {d}" for d, ip in results]
     adg = ["! Title: my-hosts", f"! Updated: {stamp}"] + \
