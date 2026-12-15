@@ -5,7 +5,8 @@ from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from functools import partial
 
 DATA = os.getenv("DATA_DIR", "/data")
-DOMAINS_FILE = os.getenv("DOMAINS_FILE", "/app/domains.txt")
+DOMAINS_FILE = os.getenv("DOMAINS_FILE", "/config/domains.txt")
+DEFAULT_DOMAINS = "/app/domains.txt"
 RUN_AT = os.getenv("RUN_AT", "04:00")
 PORT = int(os.getenv("PORT", "26110"))
 TIMEOUT = float(os.getenv("TIMEOUT", "3"))
@@ -66,9 +67,21 @@ def best_ip(domain):
     return domain, ip
 
 
+def load_domains():
+    """优先读挂载的 DOMAINS_FILE；不存在、是目录或为空时回退到镜像自带列表。"""
+    for path in (DOMAINS_FILE, DEFAULT_DOMAINS):
+        if not os.path.isfile(path):
+            continue
+        with open(path, encoding="utf-8") as f:
+            domains = [l.strip() for l in f if l.strip() and not l.strip().startswith("#")]
+        if domains:
+            log(f"使用域名列表: {path}")
+            return domains
+    raise RuntimeError("没有可用的域名列表")
+
+
 def run():
-    with open(DOMAINS_FILE, encoding="utf-8") as f:
-        domains = [l.strip() for l in f if l.strip() and not l.strip().startswith("#")]
+    domains = load_domains()
     log(f"开始检测 {len(domains)} 个域名")
     with ThreadPoolExecutor(8) as ex:
         results = [r for r in ex.map(best_ip, domains) if r[1]]

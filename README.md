@@ -29,7 +29,9 @@ curl http://<机器IP>:26110/adguard.txt
 | `TIMEOUT` | `3` | 单次连接超时（秒） |
 | `PORT` | `26110` | HTTP 端口 |
 
-增加域名：编辑 `domains.txt` 后 `docker restart my-hosts`。
+增加域名：新建 `config/domains.txt`（格式同仓库里的 `domains.txt`），然后 `docker restart my-hosts`；没有这个文件时使用镜像自带列表。
+
+compose 默认使用 `network_mode: host`，26110 直接监听在宿主机，端口冲突时用 `PORT` 环境变量修改。
 
 ## 注意
 - 必须部署在与 ADGH 相同的网络（家里/局域网），不要放海外服务器。

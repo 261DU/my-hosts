@@ -37,14 +37,17 @@ README.md                    给用户看的说明
 | `PORT` | `26110` | HTTP 端口 |
 | `TIMEOUT` | `3` | 连接超时（秒） |
 | `DATA_DIR` | `/data` | 输出目录 |
-| `DOMAINS_FILE` | `/app/domains.txt` | 域名列表 |
+| `DOMAINS_FILE` | `/config/domains.txt` | 自定义域名列表；不存在、是目录或为空时回退到镜像内 `/app/domains.txt` |
 
 ## 约定
 - 保持零第三方依赖，只用 Python 标准库。
 - 改端口时要同步改 `app.py`、`Dockerfile`、`docker-compose.yml`、`README.md` 这四处。
 - 名称统一用 `my-hosts`（容器名、镜像名、规则标题）。镜像名取自仓库名，所以 GitHub 仓库名必须是 `my-hosts`。
 - `data/` 目录已加入 `.gitignore`，不要提交。
+- compose 默认 `network_mode: host`，不写 `ports`。
+- 不要把单个文件挂载到镜像里已有的文件路径（宿主机缺文件时 Docker 会建空目录导致启动失败），自定义配置统一挂 `./config:/config` 目录。
 - 用户用 GitHub Desktop 提交和推送。改完代码后提醒用户 Commit 并 Push，推送后才会触发镜像构建。
+- 每次改完都要给出一份可直接粘贴到 GitHub Desktop 的提交信息：Summary 一行（Conventional Commits 风格，如 `fix: ...`），Description 列出改动要点。
 - 部署机必须和 ADGH 在同一个网络，测速结果才有意义；容器自身的 DNS 不能走本规则。
 
 ## 已知局限 / 待办

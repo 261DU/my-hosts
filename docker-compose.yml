@@ -3,11 +3,11 @@ services:
     image: ghcr.io/261du/my-hosts:latest
     container_name: my-hosts
     restart: unless-stopped
+    network_mode: host          # 用宿主机网络测速更真实；26110 直接监听在宿主机
     environment:
       - TZ=Asia/Shanghai
       - RUN_AT=04:00
+      # - PORT=26110
     volumes:
       - ./data:/data
-      - ./domains.txt:/app/domains.txt:ro   # 可选：挂载后改域名只需重启
-    ports:
-      - "26110:26110"
+      - ./config:/config        # 可选：放 config/domains.txt 自定义域名，没有则用镜像自带列表
