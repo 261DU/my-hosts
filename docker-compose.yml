@@ -6,8 +6,9 @@ services:
     network_mode: host          # 测速必须用宿主机网络
     environment:
       - TZ=Asia/Shanghai
-      - RUN_AT=03:30            # 比 my-hosts 早半小时
-      # - CFST_ARGS=-dn 10 -tl 250 -sl 1 -url https://你的测速地址
+      - RUN_AT=03:30,18:30      # 凌晨 + 晚高峰前各测一次，均早于 my-hosts 半小时
+      - CFST_IPV6=1             # 同时测 IPv6，结果写入 data/cf/result6.csv；无 IPv6 设为 0
+      - CFST_ARGS=-dn 5 -dt 5 -t 2 -tl 200 -sl 1   # 测速地址失效时追加 -url https://你的测速地址
     volumes:
       - ./data/cf:/data
 
@@ -18,10 +19,14 @@ services:
     network_mode: host          # 用宿主机网络测速更真实；26110 直接监听在宿主机
     environment:
       - TZ=Asia/Shanghai
-      - RUN_AT=04:00
+      - RUN_AT=04:00,19:00      # cfst 结果更新后也会自动重新生成（CF_WATCH）
+      # - KEEP_DAYS=3           # 测速失败时沿用上次 IP 的天数
+      # - SWITCH_RATIO=0.8      # 新 IP 快 20% 以上才切换
+      # - CF_WATCH=300          # 每 300 秒检查 cfst 结果是否更新，0 关闭
       # - PORT=26110
       # - CF_TOP=5
       # - CF_MAX_AGE=48
+      - CF_IPV6=1               # CF 域名同时写 AAAA 优选规则；设为 0 只写 A
     volumes:
       - ./data:/data            # 含 cfst 输出的 data/cf/result.csv
       - ./config:/config        # 可选：放 config/domains.txt 自定义域名，没有则用镜像自带列表

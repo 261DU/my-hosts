@@ -17,7 +17,7 @@ docker logs -f my-hosts
 curl http://127.0.0.1:26110/adguard.txt
 ```
 
-> cfst 首次启动会马上测一次，耗时几分钟；my-hosts 可能先于它完成，此时 CF 域名会回退 DoH 测速，第二天就会用上优选结果。想立即生效可在 cfst 完成后 `docker restart my-hosts`。
+> cfst 首次启动会马上测一次，耗时几分钟；my-hosts 可能先于它完成，此时 CF 域名先用 DoH 结果，检测到 cfst 结果更新后（默认每 5 分钟检查）会自动重新生成规则。
 
 ## AdGuard Home 订阅
 过滤器 → DNS 黑名单 → 添加黑名单 → 自定义列表：
@@ -41,19 +41,27 @@ example.com
 **my-hosts**
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `RUN_AT` | `04:00` | 每天运行时间（启动时也会立即跑一次） |
+| `RUN_AT` | `04:00,19:00` | 每天运行时间，逗号分隔多个（启动时也会立即跑一次） |
+| `KEEP_DAYS` | `3` | 测速失败或超过延迟上限时，沿用上次 IP 的最长天数，`0` 不沿用 |
+| `SWITCH_RATIO` | `0.8` | 新 IP 延迟低于旧 IP × 此值才切换，`1` 为总是选最快 |
+| `CF_WATCH` | `300` | 每隔多少秒检查 cfst 结果，更新后自动重新生成规则，`0` 关闭 |
 | `TIMEOUT` | `3` | 单次连接超时（秒） |
+| `WORKERS` | `8` | 同时测速的域名数 |
+| `IP_WORKERS` | `4` | 单个域名内同时测速的候选 IP 数；总并发约 WORKERS×IP_WORKERS（默认 32） |
 | `PORT` | `26110` | HTTP 端口 |
 | `CF_RESULT` | `/data/cf/result.csv` | cfst 结果文件 |
 | `CF_TOP` | `5` | 取前几个优选 IP 做复核 |
 | `CF_MAX_AGE` | `48` | 结果超过多少小时视为过期，回退 DoH |
+| `CF_RESULT6` | `/data/cf/result6.csv` | cfst IPv6 结果文件 |
+| `CF_IPV6` | `1` | CF 域名同时写 AAAA 优选规则，`0` 只写 A |
 | `MAX_LATENCY` | `800` | 最快 IP 延迟超过多少 ms 不写入规则（走默认解析），`0` 不限制 |
 
 **cfst**
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `RUN_AT` | `03:30` | 每天运行时间，建议早于 my-hosts |
-| `CFST_ARGS` | `-dn 10 -tl 250 -sl 1` | 传给 CloudflareST 的参数；默认测速地址失效时加 `-url https://你的测速地址` |
+| `RUN_AT` | `03:30,18:30` | 每天运行时间，逗号分隔多个，建议早于 my-hosts |
+| `CFST_IPV6` | `1` | 测完 IPv4 后再测 IPv6（需宿主机有 IPv6），`0` 关闭 |
+| `CFST_ARGS` | `-dn 5 -dt 5 -t 2 -tl 200 -sl 1` | 传给 CloudflareST 的参数；默认测速地址失效时加 `-url https://你的测速地址` |
 
 ## 注意
 - 必须部署在与 ADGH 相同的网络（家里/局域网），不要放海外服务器。

@@ -7,13 +7,21 @@ from functools import partial
 DATA = os.getenv("DATA_DIR", "/data")
 DOMAINS_FILE = os.getenv("DOMAINS_FILE", "/config/domains.txt")
 DEFAULT_DOMAINS = "/app/domains.txt"
-RUN_AT = os.getenv("RUN_AT", "04:00")
+RUN_AT = os.getenv("RUN_AT", "04:00,19:00")  # 多个时间用逗号分隔
 PORT = int(os.getenv("PORT", "26110"))
 TIMEOUT = float(os.getenv("TIMEOUT", "3"))
+WORKERS = int(os.getenv("WORKERS", "8"))  # 并发域名数
+IP_WORKERS = int(os.getenv("IP_WORKERS", "4"))  # 单域名内候选 IP 并发数；总并发约 WORKERS×IP_WORKERS
 MAX_LATENCY = float(os.getenv("MAX_LATENCY", "800"))  # ms，超过不写入规则；0 = 不限制
+KEEP_DAYS = float(os.getenv("KEEP_DAYS", "3"))  # 测速失败时沿用上次 IP 的最长天数；0 = 不沿用
+SWITCH_RATIO = float(os.getenv("SWITCH_RATIO", "0.8"))  # 新 IP 延迟 < 旧 IP × 此值才切换；1 = 总是选最快
+CF_WATCH = int(os.getenv("CF_WATCH", "300"))  # 秒，检查 cfst 结果是否更新；0 = 关闭
 CF_RESULT = os.getenv("CF_RESULT", "/data/cf/result.csv")
+CF_RESULT6 = os.getenv("CF_RESULT6", "/data/cf/result6.csv")
+CF_IPV6 = os.getenv("CF_IPV6", "1") != "0"  # CF 域名同时优选 IPv6（AAAA）
 CF_TOP = int(os.getenv("CF_TOP", "5"))
 CF_MAX_AGE = float(os.getenv("CF_MAX_AGE", "48"))  # 小时
+STATE_FILE = os.path.join(DATA, "state.json")
 # GitHub 静态资源（Fastly）固定候选，弥补 DoH 返回 IP 过少
 GITHUB_FASTLY = {f"185.199.{n}.133" for n in range(108, 112)}
 GITHUB_FASTLY_SUFFIX = ("githubusercontent.com", "githubassets.com")
@@ -23,6 +31,7 @@ DOH = [
     "https://cloudflare-dns.com/dns-query?name={}&type=A",
     "https://dns.google/resolve?name={}&type=A",
 ]
+last_cf_count = 0
 
 
 def log(*a):
@@ -42,8 +51,9 @@ def candidates(domain):
     ips = set()
     if domain.endswith(GITHUB_FASTLY_SUFFIX):
         ips |= GITHUB_FASTLY
-    for u in DOH:
-        ips |= doh_query(u, domain)
+    with ThreadPoolExecutor(len(DOH)) as ex:  # 多个 DoH 同时查询
+        for r in ex.map(lambda u: doh_query(u, domain), DOH):
+            ips |= r
     try:
         ips |= {i[4][0] for i in socket.getaddrinfo(domain, 443, socket.AF_INET)}
     except Exception:
@@ -51,37 +61,95 @@ def candidates(domain):
     return ips
 
 
+def tls_handshake(ip, domain, ctx):
+    try:
+        t = time.perf_counter()
+        with socket.create_connection((ip, 443), timeout=TIMEOUT) as s:
+            with ctx.wrap_socket(s, server_hostname=domain):
+                return (time.perf_counter() - t) * 1000
+    except Exception:
+        return None
+
+
 def tls_latency(ip, domain):
+    """首次失败直接放弃；先测 2 次，结果接近就取平均，差距大再补第 3 次取中位数。"""
     ctx = ssl.create_default_context()  # 校验证书，过滤污染 IP
-    res = []
-    for _ in range(3):
-        try:
-            t = time.perf_counter()
-            with socket.create_connection((ip, 443), timeout=TIMEOUT) as s:
-                with ctx.wrap_socket(s, server_hostname=domain):
-                    res.append((time.perf_counter() - t) * 1000)
-        except Exception:
-            pass
-    return statistics.median(res) if len(res) >= 2 else None
+    first = tls_handshake(ip, domain, ctx)
+    if first is None:
+        return None
+    second = tls_handshake(ip, domain, ctx)
+    if second is None:
+        return None
+    if abs(first - second) <= max(first, second) * 0.3:
+        return (first + second) / 2
+    third = tls_handshake(ip, domain, ctx)
+    res = [x for x in (first, second, third) if x is not None]
+    return statistics.median(res)
 
 
-def accept(domain, lat, ip, tag, ok, total):
-    """延迟超过 MAX_LATENCY 时丢弃，让该域名走默认解析。"""
-    if MAX_LATENCY and lat > MAX_LATENCY:
-        log(f"[slow] {domain}: 最快 {ip} {lat:.0f}ms > {MAX_LATENCY:.0f}ms，不写入")
-        return domain, None
-    log(f"[{tag}] {domain} -> {ip} {lat:.0f}ms （{ok}/{total} 可用）")
-    return domain, ip
+def score_ips(ips, domain):
+    """同一域名的候选 IP 并发测速（最多 IP_WORKERS 个），返回 [(延迟, IP)]。"""
+    ips = list(ips)
+    if not ips:
+        return []
+    with ThreadPoolExecutor(min(len(ips), IP_WORKERS)) as ex:
+        lats = list(ex.map(lambda ip: tls_latency(ip, domain), ips))
+    return [(lat, ip) for lat, ip in zip(lats, ips) if lat is not None]
 
 
-def best_ip(domain):
-    ips = candidates(domain)
-    scored = [(lat, ip) for ip in ips if (lat := tls_latency(ip, domain)) is not None]
-    if not scored:
-        log(f"[x] {domain}: 无可用 IP（候选 {len(ips)}）")
-        return domain, None
-    lat, ip = min(scored)
-    return accept(domain, lat, ip, "ok", len(scored), len(ips))
+def with_old(ips, old, v6=False):
+    """把上次使用的 IP 加入候选，便于比较是否值得切换。"""
+    ips = list(ips)
+    if old and ((":" in old["ip"]) == v6) and old["ip"] not in ips:
+        ips.append(old["ip"])
+    return ips
+
+
+def pick(domain, rtype, scored, old, tag, total):
+    """选出最终 IP。返回 {"ip", "lat", "ts"} 或 None。
+    - 新 IP 没有比旧 IP 快到 SWITCH_RATIO 以上时保持旧 IP
+    - 测速失败或超过 MAX_LATENCY 时，在 KEEP_DAYS 内沿用上次结果"""
+    now = time.time()
+    if scored:
+        lat, ip = min(scored)
+        if old and ip != old["ip"]:
+            old_lat = next((l for l, i in scored if i == old["ip"]), None)
+            if old_lat is not None and lat >= old_lat * SWITCH_RATIO:
+                lat, ip, tag = old_lat, old["ip"], tag + "/保持"
+        if not (MAX_LATENCY and lat > MAX_LATENCY):
+            log(f"[{tag}] {domain} -> {ip} {lat:.0f}ms （{len(scored)}/{total} 可用）")
+            return {"ip": ip, "lat": round(lat), "ts": now}
+        log(f"[slow] {domain}: 最快 {ip} {lat:.0f}ms > {MAX_LATENCY:.0f}ms")
+    else:
+        log(f"[x] {domain}: 无可用 {rtype}（候选 {total}）")
+    if old and KEEP_DAYS and now - old["ts"] <= KEEP_DAYS * 86400:
+        log(f"[keep] {domain} 沿用上次 {old['ip']}（{(now - old['ts']) / 3600:.0f}h 前测得）")
+        return old
+    return None
+
+
+def best_ip(domain, old=None):
+    ips = with_old(candidates(domain), old)
+    return pick(domain, "IP", score_ips(ips, domain), old, "ok", len(ips))
+
+
+def best_cf_ip(domain, cf_ips, old=None):
+    """用优选 IP 做 TLS 复核（校验证书）；全部失败时回退普通测速。"""
+    ips = with_old(cf_ips, old)
+    scored = score_ips(ips, domain)
+    if scored:
+        return pick(domain, "IP", scored, old, "cf", len(ips))
+    if cf_ips:
+        log(f"[cf] {domain}: 优选 IP 均不可用，回退 DoH 测速")
+    return best_ip(domain, old)
+
+
+def best_cf_ip6(domain, cf_ips6, old=None):
+    """IPv6 优选；失败且无可沿用结果时不写 AAAA（走默认解析）。"""
+    ips = with_old(cf_ips6, old, v6=True)
+    if not ips:
+        return None
+    return pick(domain, "IPv6", score_ips(ips, domain), old, "cf6", len(ips))
 
 
 def parse_domains(path):
@@ -112,77 +180,128 @@ def load_domains():
     raise RuntimeError("没有可用的域名列表")
 
 
-def load_cf_ips():
-    """读取 cfst 的 result.csv（已按下载速度排序），取前 CF_TOP 个 IPv4；缺失或过期返回空。"""
-    if not os.path.isfile(CF_RESULT):
-        log(f"[cf] 未找到 {CF_RESULT}，CF 域名回退 DoH 测速")
+def load_cf_ips(path, v6=False):
+    """读取 cfst 结果（已按下载速度排序），取前 CF_TOP 个指定协议的 IP；缺失或过期返回空。"""
+    tag = "cf6" if v6 else "cf"
+    if not os.path.isfile(path):
+        log(f"[{tag}] 未找到 {path}" + ("，CF 域名只写 A 记录" if v6 else "，CF 域名回退 DoH 测速"))
         return []
-    age = (time.time() - os.path.getmtime(CF_RESULT)) / 3600
+    age = (time.time() - os.path.getmtime(path)) / 3600
     if age > CF_MAX_AGE:
-        log(f"[cf] 结果已过期 {age:.0f}h > {CF_MAX_AGE:.0f}h，CF 域名回退 DoH 测速")
+        log(f"[{tag}] 结果已过期 {age:.0f}h > {CF_MAX_AGE:.0f}h，不使用")
         return []
     ips = []
     try:
-        with open(CF_RESULT, encoding="utf-8-sig", newline="") as f:
+        with open(path, encoding="utf-8-sig", newline="") as f:
             rows = csv.reader(f)
             next(rows, None)  # 表头
             for row in rows:
                 ip = row[0].strip() if row else ""
-                if ip and ":" not in ip and ip not in ips:
+                if ip and ((":" in ip) == v6) and ip not in ips:
                     ips.append(ip)
                 if len(ips) >= CF_TOP:
                     break
     except Exception as e:
-        log("[cf] 读取结果失败:", e)
+        log(f"[{tag}] 读取结果失败:", e)
         return []
-    log(f"[cf] 优选 IP: {', '.join(ips) or '无'}")
+    log(f"[{tag}] 优选 IP: {', '.join(ips) or '无'}")
     return ips
 
 
-def best_cf_ip(domain, cf_ips):
-    """用优选 IP 对域名做 TLS 复核（校验证书），选可用且最快的；全部失败回退普通测速。"""
-    scored = [(lat, ip) for ip in cf_ips if (lat := tls_latency(ip, domain)) is not None]
-    if scored:
-        lat, ip = min(scored)
-        return accept(domain, lat, ip, "cf", len(scored), len(cf_ips))
-    if cf_ips:
-        log(f"[cf] {domain}: 优选 IP 均不可用，回退 DoH 测速")
-    return best_ip(domain)
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def write_atomic(name, text):
+    tmp = os.path.join(DATA, name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, os.path.join(DATA, name))  # 原子替换
 
 
 def run():
+    global last_cf_count
+    t0 = time.perf_counter()
     normal, cf = load_domains()
-    cf_ips = load_cf_ips() if cf else []
+    last_cf_count = len(cf)
+    state = load_state()
+    cf_ips = load_cf_ips(CF_RESULT) if cf else []
+    cf_ips6 = load_cf_ips(CF_RESULT6, v6=True) if cf and CF_IPV6 else []
     log(f"开始检测 {len(normal)} 个普通域名、{len(cf)} 个 CF 域名")
-    with ThreadPoolExecutor(8) as ex:
-        futs = [ex.submit(best_ip, d) for d in normal] + \
-               [ex.submit(best_cf_ip, d, cf_ips) for d in cf]
-        results = [r for r in (f.result() for f in futs) if r[1]]
+    with ThreadPoolExecutor(WORKERS) as ex:
+        futs = {}
+        for d in normal:
+            futs[f"{d}|A"] = ex.submit(best_ip, d, state.get(f"{d}|A"))
+        for d in cf:
+            futs[f"{d}|A"] = ex.submit(best_cf_ip, d, cf_ips, state.get(f"{d}|A"))
+            if CF_IPV6:
+                futs[f"{d}|AAAA"] = ex.submit(best_cf_ip6, d, cf_ips6, state.get(f"{d}|AAAA"))
+        new_state = {}
+        for key, f in futs.items():
+            r = f.result()
+            if r:
+                new_state[key] = r
+    results = [(k.split("|")[0], v["ip"]) for k, v in new_state.items()]
     stamp = datetime.now().strftime("%F %T")
     hosts = [f"# Updated: {stamp}"] + [f"{ip} {d}" for d, ip in results]
     adg = ["! Title: my-hosts", f"! Updated: {stamp}"] + \
-          [f"||{d}^$dnsrewrite=NOERROR;A;{ip}" for d, ip in results]
-    for name, lines in (("hosts.txt", hosts), ("adguard.txt", adg)):
-        tmp = os.path.join(DATA, name + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-        os.replace(tmp, os.path.join(DATA, name))  # 原子替换
-    log(f"完成，写入 {len(results)} 条")
+          [f"||{d}^$dnsrewrite=NOERROR;{'AAAA' if ':' in ip else 'A'};{ip}" for d, ip in results]
+    write_atomic("hosts.txt", "\n".join(hosts) + "\n")
+    write_atomic("adguard.txt", "\n".join(adg) + "\n")
+    write_atomic("state.json", json.dumps(new_state, ensure_ascii=False, indent=1))
+    log(f"完成，写入 {len(results)} 条，用时 {time.perf_counter() - t0:.0f}s")
+
+
+def run_times():
+    times = set()
+    for x in RUN_AT.split(","):
+        try:
+            h, m = map(int, x.strip().split(":"))
+            times.add((h, m))
+        except ValueError:
+            if x.strip():
+                log(f"忽略无效的 RUN_AT 时间: {x!r}")
+    return sorted(times) or [(4, 0)]
+
+
+def next_run(now):
+    best = None
+    for h, m in run_times():
+        t = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if t <= now:
+            t += timedelta(days=1)
+        best = t if best is None or t < best else best
+    return best
+
+
+def cf_mtime():
+    return tuple(os.path.getmtime(p) if os.path.isfile(p) else 0 for p in (CF_RESULT, CF_RESULT6))
 
 
 def scheduler():
     while True:
+        seen = cf_mtime()
         try:
             run()
         except Exception as e:
             log("运行出错:", e)
-        h, m = map(int, RUN_AT.split(":"))
-        now = datetime.now()
-        nxt = now.replace(hour=h, minute=m, second=0, microsecond=0)
-        if nxt <= now:
-            nxt += timedelta(days=1)
+        nxt = next_run(datetime.now())
         log(f"下次运行: {nxt}")
-        time.sleep((nxt - now).total_seconds())
+        while True:
+            now = datetime.now()
+            if now >= nxt:
+                break
+            wait = (nxt - now).total_seconds()
+            if CF_WATCH > 0:
+                wait = min(wait, CF_WATCH)
+            time.sleep(wait)
+            if CF_WATCH > 0 and last_cf_count and cf_mtime() != seen:
+                log("[cf] 检测到 cfst 结果更新，重新生成规则")
+                break
 
 
 if __name__ == "__main__":
