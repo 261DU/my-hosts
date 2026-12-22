@@ -1,7 +1,9 @@
 #!/bin/sh
 # 启动时跑一次，之后在 RUN_AT 的每个时间点运行（逗号分隔，如 03:30,18:30）
 # IPv4 结果 -> $OUT_DIR/result.csv；CFST_IPV6=1 时 IPv6 结果 -> $OUT_DIR/result6.csv（原子写入）
+# 注意：date 用的是 coreutils 版本（支持 -d），而不是 busybox 自带的 date。
 mkdir -p "$OUT_DIR"
+echo "date 版本检查: $(date --version 2>&1 | head -n1)"
 
 test_once() {  # $1=IP 段文件 $2=输出文件 $3=标签
   echo "$(date '+%F %T') 开始 $3 测速: $CFST_ARGS"
@@ -27,20 +29,33 @@ run() {
   fi
 }
 
-next_ts() {  # 计算 RUN_AT 中最近的下一个时间点
-  now=$(date +%s); best=0
+# 计算 RUN_AT 中最近的下一个时间点（epoch 秒）。date -d 不可用时整体回退到 +86400。
+next_ts() {
+  now=$(date +%s)
+  best=0
+  today=$(date +%F)
   for t in $(echo "$RUN_AT" | tr ',' ' '); do
-    ts=$(date -d "$(date +%F) $t" +%s 2>/dev/null) || { echo "忽略无效时间: $t" >&2; continue; }
+    ts=$(date -d "$today $t" +%s 2>/dev/null)
+    if [ -z "$ts" ]; then
+      echo "忽略无效或不受支持的时间: $t" >&2
+      continue
+    fi
     [ "$ts" -le "$now" ] && ts=$((ts + 86400))
     if [ "$best" -eq 0 ] || [ "$ts" -lt "$best" ]; then best=$ts; fi
   done
-  [ "$best" -eq 0 ] && best=$((now + 86400))
+  if [ "$best" -eq 0 ]; then
+    echo "RUN_AT 解析全部失败，回退为 24 小时后重跑" >&2
+    best=$((now + 86400))
+  fi
   echo "$best"
 }
 
 while true; do
   run
   next=$(next_ts)
-  echo "$(date '+%F %T') 下次运行: $(date -d "@$next" '+%F %T')"
-  sleep $((next - $(date +%s)))
+  now=$(date +%s)
+  wait=$((next - now))
+  [ "$wait" -lt 60 ] && wait=60  # next_ts 解析失败等异常情况下的最小等待，避免忙循环
+  echo "$(date '+%F %T') 下次运行: $(date -d "@$next" '+%F %T' 2>/dev/null || echo "+${wait}s 后")"
+  sleep "$wait"
 done

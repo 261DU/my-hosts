@@ -8,11 +8,21 @@ DATA = os.getenv("DATA_DIR", "/data")
 DOMAINS_FILE = os.getenv("DOMAINS_FILE", "/config/domains.txt")
 DEFAULT_DOMAINS = "/app/domains.txt"
 RUN_AT = os.getenv("RUN_AT", "04:00,19:00")  # 多个时间用逗号分隔
+BIND = os.getenv("BIND", "127.0.0.1")  # HTTP 监听地址；留空或 0.0.0.0 监听所有网卡
 PORT = int(os.getenv("PORT", "26110"))
+PUBLIC_FILES = {"hosts.txt", "adguard.txt"}  # 对外只暴露这两个文件，其余（state.json、cf/*）一律 404
 TIMEOUT = float(os.getenv("TIMEOUT", "3"))
 WORKERS = int(os.getenv("WORKERS", "8"))  # 并发域名数
 IP_WORKERS = int(os.getenv("IP_WORKERS", "4"))  # 单域名内候选 IP 并发数；总并发约 WORKERS×IP_WORKERS
 MAX_LATENCY = float(os.getenv("MAX_LATENCY", "800"))  # ms，超过不写入规则；0 = 不限制
+MAX_LATENCY_OVERRIDE = {}  # 域名 -> 单独的 ms 上限，解析自 MAX_LATENCY_MAP
+for _item in os.getenv("MAX_LATENCY_MAP", "").split(","):
+    if "=" in _item:
+        _d, _v = _item.split("=", 1)
+        try:
+            MAX_LATENCY_OVERRIDE[_d.strip()] = float(_v)
+        except ValueError:
+            pass
 KEEP_DAYS = float(os.getenv("KEEP_DAYS", "3"))  # 测速失败时沿用上次 IP 的最长天数；0 = 不沿用
 SWITCH_RATIO = float(os.getenv("SWITCH_RATIO", "0.8"))  # 新 IP 延迟 < 旧 IP × 此值才切换；1 = 总是选最快
 CF_WATCH = int(os.getenv("CF_WATCH", "300"))  # 秒，检查 cfst 结果是否更新；0 = 关闭
@@ -72,7 +82,8 @@ def tls_handshake(ip, domain, ctx):
 
 
 def tls_latency(ip, domain):
-    """首次失败直接放弃；先测 2 次，结果接近就取平均，差距大再补第 3 次取中位数。"""
+    """TLS 握手延迟（毫秒），并用证书校验过滤污染 IP。
+    首次失败直接放弃；先测 2 次，结果接近（相差 ≤30%）就取平均，否则补第 3 次取中位数。"""
     ctx = ssl.create_default_context()  # 校验证书，过滤污染 IP
     first = tls_handshake(ip, domain, ctx)
     if first is None:
@@ -108,18 +119,19 @@ def with_old(ips, old, v6=False):
 def pick(domain, rtype, scored, old, tag, total):
     """选出最终 IP。返回 {"ip", "lat", "ts"} 或 None。
     - 新 IP 没有比旧 IP 快到 SWITCH_RATIO 以上时保持旧 IP
-    - 测速失败或超过 MAX_LATENCY 时，在 KEEP_DAYS 内沿用上次结果"""
+    - 测速失败或超过该域名的延迟上限时，在 KEEP_DAYS 内沿用上次结果"""
     now = time.time()
+    limit = MAX_LATENCY_OVERRIDE.get(domain, MAX_LATENCY)
     if scored:
         lat, ip = min(scored)
         if old and ip != old["ip"]:
             old_lat = next((l for l, i in scored if i == old["ip"]), None)
             if old_lat is not None and lat >= old_lat * SWITCH_RATIO:
                 lat, ip, tag = old_lat, old["ip"], tag + "/保持"
-        if not (MAX_LATENCY and lat > MAX_LATENCY):
+        if not (limit and lat > limit):
             log(f"[{tag}] {domain} -> {ip} {lat:.0f}ms （{len(scored)}/{total} 可用）")
             return {"ip": ip, "lat": round(lat), "ts": now}
-        log(f"[slow] {domain}: 最快 {ip} {lat:.0f}ms > {MAX_LATENCY:.0f}ms")
+        log(f"[slow] {domain}: 最快 {ip} {lat:.0f}ms > {limit:.0f}ms")
     else:
         log(f"[x] {domain}: 无可用 {rtype}（候选 {total}）")
     if old and KEEP_DAYS and now - old["ts"] <= KEEP_DAYS * 86400:
@@ -153,8 +165,11 @@ def best_cf_ip6(domain, cf_ips6, old=None):
 
 
 def parse_domains(path):
-    """返回 (普通域名, CF 域名)。[cloudflare] 之后归入 CF 组，其他 [xxx] 切回普通组。"""
+    """返回 (普通域名, CF 域名)。[cloudflare] 之后归入 CF 组，其他 [xxx] 切回普通组。
+    同一个域名重复出现（含跨组重复）时，只保留第一次出现的分组，并打印一次告警。"""
     normal, cf = [], []
+    seen = {}
+    target_name = "normal"
     target = normal
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -162,8 +177,14 @@ def parse_domains(path):
             if not line:
                 continue
             if line.startswith("[") and line.endswith("]"):
-                target = cf if line[1:-1].strip().lower() == "cloudflare" else normal
+                is_cf = line[1:-1].strip().lower() == "cloudflare"
+                target, target_name = (cf, "cloudflare") if is_cf else (normal, "normal")
                 continue
+            if line in seen:
+                if seen[line] != target_name:
+                    log(f"[warn] {line} 同时出现在 {seen[line]} 和 {target_name} 分组，按先出现的为准")
+                continue
+            seen[line] = target_name
             target.append(line)
     return normal, cf
 
@@ -304,8 +325,35 @@ def scheduler():
                 break
 
 
+class PublicOnlyHandler(SimpleHTTPRequestHandler):
+    """只对外提供 PUBLIC_FILES 里列出的文件，其余路径一律 404（含 state.json、cf/ 子目录）。"""
+
+    def _allowed(self):
+        name = self.path.split("?", 1)[0].lstrip("/")
+        return name in PUBLIC_FILES
+
+    def do_GET(self):
+        if not self._allowed():
+            self.send_error(404, "File not found")
+            return
+        super().do_GET()
+
+    def do_HEAD(self):
+        if not self._allowed():
+            self.send_error(404, "File not found")
+            return
+        super().do_HEAD()
+
+    def list_directory(self, path):
+        self.send_error(404, "File not found")
+        return None
+
+
 if __name__ == "__main__":
     os.makedirs(DATA, exist_ok=True)
+    log(f"时区: {time.tzname}，当前本地时间: {datetime.now()}")
     threading.Thread(target=scheduler, daemon=True).start()
-    ThreadingHTTPServer(("0.0.0.0", PORT),
-                        partial(SimpleHTTPRequestHandler, directory=DATA)).serve_forever()
+    bind_addr = BIND or "0.0.0.0"
+    log(f"HTTP 监听 {bind_addr}:{PORT}，仅提供: {', '.join(sorted(PUBLIC_FILES))}")
+    ThreadingHTTPServer((bind_addr, PORT),
+                        partial(PublicOnlyHandler, directory=DATA)).serve_forever()

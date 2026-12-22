@@ -15,7 +15,11 @@ RUN apk add --no-cache tzdata ca-certificates coreutils curl \
  && { [ -z "$IP6F" ] || cp "$IP6F" /opt/cfst/ipv6.txt; } \
  && rm -rf /tmp/x /tmp/cfst.tar.gz && apk del curl
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+RUN chmod +x /entrypoint.sh \
+ # 确认 coreutils 的 date 支持 -d（GNU 语法）；镜像里 busybox 的 date 不支持，构建期直接失败比运行时死循环更早暴露问题
+ && date -d "2000-01-01 00:00" +%s >/dev/null
 ENV TZ=Asia/Shanghai RUN_AT=03:30,18:30 CFST_ARGS="-dn 5 -dt 5 -t 2 -tl 200 -sl 1" CFST_IPV6=1 OUT_DIR=/data
 WORKDIR /opt/cfst
+HEALTHCHECK --interval=1h --timeout=10s --start-period=2m --retries=3 \
+  CMD [ -f "$OUT_DIR/result.csv" ] && find "$OUT_DIR/result.csv" -mmin -2880 | grep -q . || exit 1
 ENTRYPOINT ["/entrypoint.sh"]

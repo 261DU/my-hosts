@@ -1,12 +1,13 @@
 # my-hosts
 
-每天自动测速 GitHub / Steam / TMDB 等域名的最快可用 IP，并支持 Cloudflare 站点优选，生成 AdGuard Home 可订阅的规则。
+每天自动测速 GitHub / Steam / TMDB 等域名的最快可用 IP，并支持 Cloudflare 站点 IPv4 + IPv6 双栈优选，生成 AdGuard Home 可订阅的规则。
 
 ## 原理
-1. 普通域名：用多个 DoH（阿里、腾讯、Cloudflare、Google）收集候选 IP
-2. Cloudflare 域名：由 `cfst` 容器（[CloudflareSpeedTest](https://github.com/XIU2/CloudflareSpeedTest)）每天扫描 CF IP 段，输出 `data/cf/result.csv`，my-hosts 取前几名
-3. 对每个 IP 做 TCP+TLS 握手并校验证书（过滤污染 / 不可用 IP），取 3 次中位数，选最快的
-4. 生成 `hosts.txt` 和 `adguard.txt`（`$dnsrewrite` 格式），通过 HTTP 26110 端口提供
+1. 普通域名：用多个 DoH（阿里、腾讯、Cloudflare、Google，并发查询）收集候选 IP
+2. Cloudflare 域名：由 `cfst` 容器（[CloudflareSpeedTest](https://github.com/XIU2/CloudflareSpeedTest)）每天分别测 IPv4 / IPv6，输出 `data/cf/result.csv`、`data/cf/result6.csv`，my-hosts 取前几名复核
+3. 对每个 IP 做 TCP+TLS 握手并校验证书（过滤污染 / 不可用 IP）；候选 IP 并发测速，首次失败即放弃，2 次结果接近取平均，否则补测一次取中位数
+4. 新旧 IP 比较：旧 IP 会重新加入候选，只有新 IP 明显更快（见 `SWITCH_RATIO`）才切换，减少规则抖动；测速全部失败时按 `KEEP_DAYS` 沿用上次结果
+5. 生成 `hosts.txt` 和 `adguard.txt`（`$dnsrewrite` 格式），对外只开放这两个文件（HTTP，默认只监听本机）
 
 ## 部署
 ```bash
@@ -25,7 +26,7 @@ curl http://127.0.0.1:26110/adguard.txt
 - `http://<宿主机IP>:26110/adguard.txt`（推荐）
 - 或 `http://<宿主机IP>:26110/hosts.txt`
 
-compose 默认 `network_mode: host`，不能用容器名访问；ADGH 在同一台机器上可填 `http://127.0.0.1:26110/adguard.txt`。
+compose 默认 `network_mode: host` 且 `BIND=127.0.0.1`，只能在宿主机本机访问。ADGH 和 my-hosts 在同一台机器上时用 `http://127.0.0.1:26110/...`；ADGH 在局域网其他设备上，需要把 `BIND` 改成 `0.0.0.0` 或宿主机的局域网 IP，再在防火墙里确认只对局域网开放 26110。`hosts.txt`、`adguard.txt` 之外的路径（包括 `state.json`、`cf/` 子目录）一律返回 404，不会对外泄露。
 
 ## 自定义域名
 新建 `config/domains.txt`（格式同仓库里的 `domains.txt`），然后 `docker restart my-hosts`；没有这个文件时使用镜像自带列表。
@@ -36,25 +37,27 @@ github.com
 [cloudflare]
 example.com
 ```
+同一个域名只能属于一个分组，重复出现时以第一次为准，并在日志里提示。
 
 ## 配置
 **my-hosts**
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `RUN_AT` | `04:00,19:00` | 每天运行时间，逗号分隔多个（启动时也会立即跑一次） |
+| `BIND` | `127.0.0.1` | HTTP 监听地址，留空或 `0.0.0.0` 监听所有网卡 |
+| `TIMEOUT` | `3` | 单次连接超时（秒） |
+| `WORKERS` | `8` | 同时测速的域名数 |
+| `IP_WORKERS` | `4` | 单个域名内同时测速的候选 IP 数；总并发约 WORKERS×IP_WORKERS |
+| `PORT` | `26110` | HTTP 端口 |
+| `MAX_LATENCY` | `800` | 最快 IP 延迟超过多少 ms 不写入规则（走默认解析），`0` 不限制 |
+| `MAX_LATENCY_MAP` | 空 | 按域名单独设上限，如 `a.com=1500,b.com=1200`，优先于 `MAX_LATENCY` |
 | `KEEP_DAYS` | `3` | 测速失败或超过延迟上限时，沿用上次 IP 的最长天数，`0` 不沿用 |
 | `SWITCH_RATIO` | `0.8` | 新 IP 延迟低于旧 IP × 此值才切换，`1` 为总是选最快 |
 | `CF_WATCH` | `300` | 每隔多少秒检查 cfst 结果，更新后自动重新生成规则，`0` 关闭 |
-| `TIMEOUT` | `3` | 单次连接超时（秒） |
-| `WORKERS` | `8` | 同时测速的域名数 |
-| `IP_WORKERS` | `4` | 单个域名内同时测速的候选 IP 数；总并发约 WORKERS×IP_WORKERS（默认 32） |
-| `PORT` | `26110` | HTTP 端口 |
-| `CF_RESULT` | `/data/cf/result.csv` | cfst 结果文件 |
+| `CF_RESULT` / `CF_RESULT6` | `/data/cf/result.csv` / `result6.csv` | cfst 结果文件 |
+| `CF_IPV6` | `1` | CF 域名同时写 AAAA 优选规则，`0` 只写 A |
 | `CF_TOP` | `5` | 取前几个优选 IP 做复核 |
 | `CF_MAX_AGE` | `48` | 结果超过多少小时视为过期，回退 DoH |
-| `CF_RESULT6` | `/data/cf/result6.csv` | cfst IPv6 结果文件 |
-| `CF_IPV6` | `1` | CF 域名同时写 AAAA 优选规则，`0` 只写 A |
-| `MAX_LATENCY` | `800` | 最快 IP 延迟超过多少 ms 不写入规则（走默认解析），`0` 不限制 |
 
 **cfst**
 | 变量 | 默认 | 说明 |
@@ -63,9 +66,15 @@ example.com
 | `CFST_IPV6` | `1` | 测完 IPv4 后再测 IPv6（需宿主机有 IPv6），`0` 关闭 |
 | `CFST_ARGS` | `-dn 5 -dt 5 -t 2 -tl 200 -sl 1` | 传给 CloudflareST 的参数；默认测速地址失效时加 `-url https://你的测速地址` |
 
+## 镜像与版本
+每次推送会同时打两个标签：`latest` 和 `日期-commit短哈希`（如 `20261222-a1b2c3d`）。需要回退时把 compose 里的 `:latest` 改成具体版本标签再 `docker compose up -d`。只有 `app.py`、`domains.txt`、`Dockerfile`、`cfst/**` 或工作流本身变化时才会触发构建，改 README / AGENTS.md 不会。
+
+## 健康检查
+两个容器都带 `HEALTHCHECK`：my-hosts 请求本机的 `hosts.txt`；cfst 检查 `result.csv` 是否在 48 小时内更新过。`docker ps` 里状态变成 `unhealthy` 说明服务已经跑起来但一直没能产出有效结果，值得去看日志。
+
 ## 注意
 - 必须部署在与 ADGH 相同的网络（家里/局域网），不要放海外服务器。
 - 容器自身 DNS 不要走 ADGH 的这份规则。
-- cfst 测速会短时间占满带宽，默认放在凌晨。
+- cfst 测速会短时间占满带宽，默认放在凌晨和晚高峰前。
 - 只对开启了 Cloudflare 代理（橙色云朵）的站点有效。
-- 对 SNI 阻断无效，此时仍需代理。
+- 对 SNI 阻断无效，此时仍需使用代理工具。
