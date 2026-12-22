@@ -1,3 +1,4 @@
+import sys
 import csv, json, os, socket, ssl, statistics, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -31,6 +32,8 @@ CF_RESULT6 = os.getenv("CF_RESULT6", "/data/cf/result6.csv")
 CF_IPV6 = os.getenv("CF_IPV6", "1") != "0"  # CF 域名同时优选 IPv6（AAAA）
 CF_TOP = int(os.getenv("CF_TOP", "5"))
 CF_MAX_AGE = float(os.getenv("CF_MAX_AGE", "48"))  # 小时
+HEALTH_MAX_AGE = float(os.getenv("HEALTH_MAX_AGE", "26"))  # 小时
+CF_MODE_FILE = os.getenv("CF_MODE_FILE", "")
 STATE_FILE = os.path.join(DATA, "state.json")
 # GitHub 静态资源（Fastly）固定候选，弥补 DoH 返回 IP 过少
 GITHUB_FASTLY = {f"185.199.{n}.133" for n in range(108, 112)}
@@ -126,7 +129,8 @@ def pick(domain, rtype, scored, old, tag, total):
         lat, ip = min(scored)
         if old and ip != old["ip"]:
             old_lat = next((l for l, i in scored if i == old["ip"]), None)
-            if old_lat is not None and lat >= old_lat * SWITCH_RATIO:
+            if (old_lat is not None and (not limit or old_lat <= limit)
+                    and lat >= old_lat * SWITCH_RATIO):
                 lat, ip, tag = old_lat, old["ip"], tag + "/保持"
         if not (limit and lat > limit):
             log(f"[{tag}] {domain} -> {ip} {lat:.0f}ms （{len(scored)}/{total} 可用）")
@@ -244,11 +248,25 @@ def write_atomic(name, text):
     os.replace(tmp, os.path.join(DATA, name))  # 原子替换
 
 
+def notify_cfst(enabled):
+    if not CF_MODE_FILE:
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(CF_MODE_FILE)), exist_ok=True)
+        tmp = CF_MODE_FILE + ".tmp"
+        with open(tmp, "w", encoding="ascii") as f:
+            f.write("on" if enabled else "off")
+        os.replace(tmp, CF_MODE_FILE)
+    except OSError as e:
+        log("[warn] 无法更新 cfst 开关:", e)
+
+
 def run():
     global last_cf_count
     t0 = time.perf_counter()
     normal, cf = load_domains()
     last_cf_count = len(cf)
+    notify_cfst(bool(cf))
     state = load_state()
     cf_ips = load_cf_ips(CF_RESULT) if cf else []
     cf_ips6 = load_cf_ips(CF_RESULT6, v6=True) if cf and CF_IPV6 else []
@@ -282,6 +300,8 @@ def run_times():
     for x in RUN_AT.split(","):
         try:
             h, m = map(int, x.strip().split(":"))
+            if not (0 <= h < 24 and 0 <= m < 60):
+                raise ValueError
             times.add((h, m))
         except ValueError:
             if x.strip():
@@ -349,7 +369,35 @@ class PublicOnlyHandler(SimpleHTTPRequestHandler):
         return None
 
 
+def check_results(verbose=False):
+    """检查输出更新时间和规则数量，允许 KEEP_DAYS 内的回退。"""
+    state = load_state()
+    now = time.time()
+    try:
+        updated = min(os.path.getmtime(os.path.join(DATA, name))
+                      for name in ("hosts.txt", "adguard.txt", "state.json"))
+    except OSError:
+        print("规则文件不完整")
+        return False
+    if verbose:
+        print(f"最近生成 {datetime.fromtimestamp(updated):%Y-%m-%d %H:%M:%S}  共 {len(state)} 条")
+        print(f"{'Domain':42} {'Type':5} {'IP':39} {'ms':>6}  Last success")
+        for key, entry in sorted(state.items()):
+            domain, _, kind = key.partition("|")
+            stamp = datetime.fromtimestamp(entry["ts"])
+            print(f"{domain:42} {kind:5} {entry['ip']:39} {entry['lat']:6}  {stamp:%Y-%m-%d %H:%M:%S}")
+    if not state:
+        print("没有可用规则")
+        return False
+    if HEALTH_MAX_AGE > 0 and now - updated > HEALTH_MAX_AGE * 3600:
+        print("规则已过期")
+        return False
+    return True
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] in (["--status"], ["--healthcheck"]):
+        sys.exit(0 if check_results("--status" in sys.argv) else 1)
     os.makedirs(DATA, exist_ok=True)
     log(f"时区: {time.tzname}，当前本地时间: {datetime.now()}")
     threading.Thread(target=scheduler, daemon=True).start()

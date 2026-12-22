@@ -21,5 +21,6 @@ RUN chmod +x /entrypoint.sh \
 ENV TZ=Asia/Shanghai RUN_AT=03:30,18:30 CFST_ARGS="-dn 5 -dt 5 -t 2 -tl 200 -sl 1" CFST_IPV6=1 OUT_DIR=/data
 WORKDIR /opt/cfst
 HEALTHCHECK --interval=1h --timeout=10s --start-period=2m --retries=3 \
-  CMD [ -f "$OUT_DIR/result.csv" ] && find "$OUT_DIR/result.csv" -mmin -2880 | grep -q . || exit 1
+  CMD if [ "$CF_AUTO" = "1" ] && [ "$(cat "$OUT_DIR/mode" 2>/dev/null)" = off ]; then exit 0; fi; \
+      [ -f "$OUT_DIR/result.csv" ] && find "$OUT_DIR/result.csv" -mmin -2880 | grep -q . || exit 1
 ENTRYPOINT ["/entrypoint.sh"]

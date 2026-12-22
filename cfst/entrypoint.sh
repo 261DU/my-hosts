@@ -50,7 +50,23 @@ next_ts() {
   echo "$best"
 }
 
+# 仅在配套 Compose 中开启联动，独立运行时沿用原有调度。
+if [ "$CF_AUTO" = "1" ]; then
+  # 首次启动等待主服务加载配置，兼容尚未升级的主服务。
+  attempts=0
+  while [ ! -f "$OUT_DIR/mode" ] && [ "$attempts" -lt 12 ]; do
+    sleep 5
+    attempts=$((attempts + 1))
+  done
+fi
+
 while true; do
+  if [ "$CF_AUTO" = "1" ] && [ "$(cat "$OUT_DIR/mode" 2>/dev/null)" = off ]; then
+    echo "Cloudflare 分组为空，暂停测速"
+    while [ "$(cat "$OUT_DIR/mode" 2>/dev/null)" = off ]; do
+      sleep 60
+    done
+  fi
   run
   next=$(next_ts)
   now=$(date +%s)

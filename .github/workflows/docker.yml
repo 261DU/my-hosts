@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'app.py'
+      - 'test_app.py'
       - 'domains.txt'
       - 'Dockerfile'
       - 'cfst/**'
@@ -16,7 +17,17 @@ permissions:
   packages: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest -v && sh -n cfst/entrypoint.sh
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     strategy:
       matrix:

@@ -12,6 +12,7 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - RUN_AT=03:30,18:30      # 凌晨 + 晚高峰前各测一次，均早于 my-hosts 半小时
+      - CF_AUTO=1               # 根据主服务写入的 cf/mode 自动启停测速
       - CFST_IPV6=1             # 同时测 IPv6，结果写入 data/cf/result6.csv；无 IPv6 设为 0
       - CFST_ARGS=-dn 5 -dt 5 -t 2 -tl 200 -sl 1   # 测速地址失效时追加 -url https://你的测速地址
     volumes:
@@ -38,6 +39,8 @@ services:
       # - CF_TOP=5
       # - CF_MAX_AGE=48
       # - MAX_LATENCY_MAP=api.themoviedb.org=1500,store.steampowered.com=1500  # 按域名单独设延迟上限
+      - CF_MODE_FILE=/data/cf/mode
+      # - HEALTH_MAX_AGE=26     # 规则文件最长允许的未更新时间（小时）
       - CF_IPV6=1               # CF 域名同时写 AAAA 优选规则；设为 0 只写 A
     volumes:
       - ./data:/data            # 含 cfst 输出的 data/cf/result.csv

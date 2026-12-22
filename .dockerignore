@@ -4,3 +4,4 @@ config/
 cfst/
 .github/
 *.md
+test_app.py
